@@ -740,11 +740,24 @@ if (typeof navigator !== 'undefined') {
   };
 
   // The viewport size of a slot's window, for C++ (wxWasmSlotRect). which: 0 width, 1 height.
+  // KICLOUD: S4.8: while this page is hidden the slot keeps the size it had (at first: this page's own
+  // size, which the frame has when it arrives): a new size would resize the frame's GL canvases, and
+  // Chromium cannot resize a WebGL canvas of a hidden page (see setGLCanvasRect). The frame then shows
+  // at that size in its window (a strip of the window may stay empty) and takes the window's size as
+  // soon as this page is visible again (wxApplyDeferredBacking asks every slot to resize).
   var wxFrameSlotSize = function (slot, which) {
     var s = frameSlots.get(slot);
     if (!s) return 0;
-    var r = wxStageRect(s);
-    return Math.max(0, Math.floor(which ? r.height : r.width));
+    if (document.visibilityState !== 'hidden' || !s.size) {
+      var r = wxStageRect(s);
+      if (document.visibilityState === 'hidden' && !s.size) {
+        var mw = document.getElementById('main-window');
+        r = mw ? { width: mw.offsetWidth, height: mw.offsetHeight } : r;
+      }
+      s.size = { width: Math.max(0, Math.floor(r.width)), height: Math.max(0, Math.floor(r.height)) };
+    }
+    if (document.visibilityState === 'hidden') wxDeferBackingUntilVisible();
+    return which ? s.size.height : s.size.width;
   };
 
   // Move a window or GL canvas element into the #window-container of `slot` (when it is not
@@ -1868,8 +1881,21 @@ if (typeof navigator !== 'undefined') {
     // blank/flicker the 3D view on every pointermove during a title-bar drag (a
     // drag is a pure move — same size). Mirrors the guard in setWindowRect.
     if (canvas.width !== newW || canvas.height !== newH) {
-      canvas.width = newW;
-      canvas.height = newH;
+      // KICLOUD: S4.8: never while this page is hidden. A WebGL context belongs to the page it was made
+      // in; when that page is hidden (the editor opened in a new browser tab, or this window minimised
+      // while a torn-off window is in front), Chromium releases the context's drawing buffers, and
+      // giving the canvas a new size then blocks this page's main thread forever, waiting for the GPU
+      // process (seen in Chromium 153 with SwiftShader and with a hardware GPU: the torn-off window and
+      // this page froze). So the new size waits until this page is visible again (wxApplyDeferredBacking);
+      // meanwhile the canvas keeps its old drawing buffer, shown at its new CSS size.
+      if (canvasSlot && document.visibilityState === 'hidden') {
+        canvas.__wxDeferredBacking = { w: newW, h: newH, slot: canvasSlot };
+        wxDeferBackingUntilVisible();
+      } else {
+        canvas.width = newW;
+        canvas.height = newH;
+        canvas.__wxDeferredBacking = null;
+      }
     }
 
     // Show the canvas now that it's properly positioned
@@ -1877,6 +1903,33 @@ if (typeof navigator !== 'undefined') {
     if (canvas.dataset.shouldBeVisible !== 'false') {
       canvas.style.display = 'block';
     }
+  };
+
+  // KICLOUD: S4.8: give every GL canvas whose new size had to wait (setGLCanvasRect: this page was
+  // hidden) that size once this page is visible again, then ask its editor to draw again (the slot's
+  // resize handler re-lays out its page frame and repaints it). One listener, added on first use.
+  var deferredBackingListening = false;
+  var wxApplyDeferredBacking = function () {
+    if (document.visibilityState === 'hidden') return;
+    var slots = {};
+    glCanvasMap.forEach(function (canvas) {
+      var d = canvas.__wxDeferredBacking;
+      if (!d) return;
+      canvas.__wxDeferredBacking = null;
+      canvas.width = d.w;
+      canvas.height = d.h;
+      slots[d.slot] = true;
+    });
+    // every slot: its frame takes its window's size now (it kept its size while this page was hidden)
+    frameSlots.forEach(function (v, slot) { slots[slot] = true; });
+    Object.keys(slots).forEach(function (slot) {
+      try { Module.ccall('wx_frame_slot_resized', null, ['number'], [Number(slot)]); } catch (e) { /* the engine is gone */ }
+    });
+  };
+  var wxDeferBackingUntilVisible = function () {
+    if (deferredBackingListening) return;
+    deferredBackingListening = true;
+    document.addEventListener('visibilitychange', wxApplyDeferredBacking);
   };
 
   // KICLOUD: a GL canvas's stacking, set by its window's kind (glcanvas.cpp, B1.6d)
